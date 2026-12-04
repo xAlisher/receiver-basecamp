@@ -424,19 +424,14 @@ QString ReceiverUiBackend::startDiscovery()
         // what 0.3.0 wants, and it survives the coming removal of "logos.dev + clusterId" (0.9.0 warns).
         // Older deliveries (0.2.x, vpavlin's 0.9.0 = 0.1.4 code) REJECT this shape cleanly —
         // createNode fails, no context is left behind — so we then fall back to legacyCfgJson.
-        // #116 delivery 0.4 (Testnet v0.4): logos.test runs relay + Mix RLN, and a node shared with Booth
-        // (one delivery node per Basecamp; whoever calls createNode first sets its config) could then only send
-        // with a membership. A listener never sends, so drop both memberships: rln-relay:false + mix:false.
-        // Receiving is unaffected (validation is off on logos.test). The keys go INSIDE messagingOverrides: in this
-        // layered shape delivery 0.4 rejects unknown top-level keys ("Unrecognized configuration option(s) found:
-        // rln-relay, mix" → "Failed to create Delivery context"). Live-checked 2026-12-04 on delivery 0.4.0: this
-        // exact config → createNode ok, rlnState Disabled, Connected, Booth announces received. Older deliveries
-        // that reject it fall back to the legacy config below like before.
+        // #116 delivery 0.4 (Testnet v0.4): keep RLN ON. Receiving needs no membership (validation is off today,
+        // and a listener never sends), and a node this Basecamp shares with Booth must carry RLN so Booth's
+        // announces are proven (RLN is mandatory for senders). Live-checked 2026-12-04 on delivery 0.4.0:
+        // this config → createNode ok, rlnState Ready, Connected, announces received.
         const QJsonObject testCfg{
             {"mode", "Core"},
             {"preset", "logos.test"},
-            {"messagingOverrides", QJsonObject{{"tcp-port", 0}, {"discv5-udp-port", 0},
-                                               {"rln-relay", false}, {"mix", false}}}
+            {"messagingOverrides", QJsonObject{{"tcp-port", 0}, {"discv5-udp-port", 0}}}
         };
         const QString testCfgJson = QString::fromUtf8(QJsonDocument(testCfg).toJson(QJsonDocument::Compact));
 
