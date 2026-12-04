@@ -111,6 +111,7 @@ private:
     // #114 newest (startedAt, seq) seen per signed station (pubkey|path). Outlives the 45 s TTL, so a replayed
     // old announce can't resurrect a station or an old NAME after its entry expired.
     QHash<QString, QPair<qint64, qint64>> m_highWater;
+    bool m_resubscribedOnConnect = false;   // #116 renew subscriptions once the node first reports Connected
     QSet<QString> m_subscribed;
 
     // #69 private streams — a derived hash(Title+Pass) topic we subscribed to, with the AEAD key +

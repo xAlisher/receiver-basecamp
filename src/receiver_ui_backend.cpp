@@ -356,6 +356,14 @@ void ReceiverUiBackend::wireDeliveryEvents()
     });
     modules().delivery_module.on("connectionStateChanged", [this](const QVariantList& d) {
         if (!d.isEmpty()) {
+            // #116 backstop for a lost subscribe reply (#20): the first time the node is Connected, renew every
+            // topic we want. Subscribing again to a held topic is harmless.
+            if (d[0].toString() == QLatin1String("Connected") && !m_resubscribedOnConnect) {
+                m_resubscribedOnConnect = true;
+                for (const QString& t : std::as_const(m_subscribed))
+                    modules().delivery_module.subscribeAsync(t, [this, t](LogosResult r) {
+                        diag(QStringLiteral("re-subscribe on Connected %1: ok=%2").arg(t).arg(r.success)); }, Timeout());
+            }
             setConnectionStatus(d[0].toString());
             diag(QStringLiteral("on connectionStateChanged -> %1").arg(d[0].toString()));
         }
@@ -544,8 +552,16 @@ bool ReceiverUiBackend::subscribeTopic(const QString& topic)
     if (!isContextReady()) return false;
     if (m_subscribed.contains(topic)) return true;
     // async — sync subscribe() would deadlock the ui-host event loop like createNode (#20)
-    modules().delivery_module.subscribeAsync(topic, [](LogosResult){}, Timeout());
+    // #116 delivery 0.4 REFUSES a subscribe until the node has started ("node is not started") where older
+    // versions queued it, and we subscribe right after startAsync. The result used to be ignored, so the
+    // directory subscription silently failed and only Mix metadata arrived. Check it; retry until it holds.
     m_subscribed.insert(topic);
+    modules().delivery_module.subscribeAsync(topic, [this, topic](LogosResult r) {
+        if (r.success) { diag(QStringLiteral("subscribed %1").arg(topic)); return; }
+        diag(QStringLiteral("subscribe %1 failed (node not started yet?) — retry in 3 s").arg(topic));
+        m_subscribed.remove(topic);
+        QTimer::singleShot(3000, this, [this, topic]{ subscribeTopic(topic); });
+    }, Timeout());
     return true;
 }
 
