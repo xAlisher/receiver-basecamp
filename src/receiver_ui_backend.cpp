@@ -424,10 +424,19 @@ QString ReceiverUiBackend::startDiscovery()
         // what 0.3.0 wants, and it survives the coming removal of "logos.dev + clusterId" (0.9.0 warns).
         // Older deliveries (0.2.x, vpavlin's 0.9.0 = 0.1.4 code) REJECT this shape cleanly —
         // createNode fails, no context is left behind — so we then fall back to legacyCfgJson.
+        // #116 delivery 0.4 (Testnet v0.4): logos.test runs relay + Mix RLN, and a node shared with Booth
+        // (one delivery node per Basecamp; whoever calls createNode first sets its config) could then only send
+        // with a membership. A listener never sends, so drop both memberships: rln-relay:false + mix:false.
+        // Receiving is unaffected (validation is off on logos.test). The keys go INSIDE messagingOverrides: in this
+        // layered shape delivery 0.4 rejects unknown top-level keys ("Unrecognized configuration option(s) found:
+        // rln-relay, mix" → "Failed to create Delivery context"). Live-checked 2026-12-04 on delivery 0.4.0: this
+        // exact config → createNode ok, rlnState Disabled, Connected, Booth announces received. Older deliveries
+        // that reject it fall back to the legacy config below like before.
         const QJsonObject testCfg{
             {"mode", "Core"},
             {"preset", "logos.test"},
-            {"messagingOverrides", QJsonObject{{"tcp-port", 0}, {"discv5-udp-port", 0}}}
+            {"messagingOverrides", QJsonObject{{"tcp-port", 0}, {"discv5-udp-port", 0},
+                                               {"rln-relay", false}, {"mix", false}}}
         };
         const QString testCfgJson = QString::fromUtf8(QJsonDocument(testCfg).toJson(QJsonDocument::Compact));
 
@@ -559,6 +568,25 @@ void ReceiverUiBackend::ingestAnnounce(const QVariant& payload)
     if (json.isEmpty()) {
         const QByteArray raw = payload.toByteArray();
         if (raw.trimmed().startsWith('{')) json = raw;
+        else if (!raw.isEmpty()) {   // the raw bytes may themselves be the base64 text Booth sends
+            const QByteArray b = QByteArray::fromBase64(raw.trimmed());
+            if (b.trimmed().startsWith('{')) json = b;
+        }
+    }
+    // #116 delivery 0.4 types the payload as bytes (std::vector<uint8_t>). Depending on the bridge it can
+    // arrive as a list of numbers or as {"_bytes": base64}; turn either back into bytes and try again.
+    if (json.isEmpty() && (payload.typeId() == QMetaType::QVariantList || payload.typeId() == QMetaType::QVariantMap)) {
+        QByteArray bytes;
+        if (payload.typeId() == QMetaType::QVariantList) {
+            for (const QVariant& x : payload.toList()) {
+                bool okNum = false; const int n = x.toInt(&okNum);
+                if (!okNum || n < 0 || n > 255) { bytes.clear(); break; }
+                bytes.append(char(n));
+            }
+        } else {
+            bytes = QByteArray::fromBase64(payload.toMap().value(QStringLiteral("_bytes")).toString().toUtf8());
+        }
+        if (!bytes.isEmpty()) { ingestAnnounce(QVariant(bytes)); return; }
     }
     // #96 EVERY drop below is diag'd. A ui_qml module's qInfo/log() is NOT captured in the Basecamp
     // log (verified: zero "[*_ui]" lines for any module), so a silently-dropped announce is otherwise
