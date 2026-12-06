@@ -1,0 +1,28 @@
+module delivery_module {
+  version "0.4.0"
+  description "Logos Delivery Module, as Receiver uses it. The flake input (delivery_module, pinned to an older rev) still bundles and builds; this file only replaces the contract the typed modules().delivery_module client is generated from. It is that rev's contract (0.1.3) unchanged, plus the two delivery_module 0.4.0 reads the RLN badge needs: getConnectionStatus and rlnState. Keep in step with logos-delivery-module src/delivery_module_plugin.h."
+  category "protocol"
+  depends []
+
+  method createNode(cfg: tstr) -> result
+  method start() -> result
+  method stop() -> result
+  method send(contentTopic: tstr, payload: bstr) -> result
+  method subscribe(contentTopic: tstr) -> result
+  method unsubscribe(contentTopic: tstr) -> result
+  method getAvailableNodeInfoIDs() -> result
+  method getNodeInfo(nodeInfoId: tstr) -> result
+  method getAvailableConfigs() -> result
+  method collectOpenMetricsText() -> tstr
+  method version() -> tstr
+  method getConnectionStatus() -> result description "Connected | PartiallyConnected | Disconnected; fails before createNode has run (0.4.0)"
+  method rlnState() -> result description "{state: Disabled|Initializing|Ready|Failed, message, registryId, rlnIdentifier, epochSizeSec, mixRegistryId?, mixRlnIdentifier?, mixEpochSizeSec?, ...} (0.4.0)"
+
+  event messageSent(requestId: tstr, messageHash: tstr, timestamp: int)
+  event messageError(requestId: tstr, messageHash: tstr, error: tstr, timestamp: int)
+  event messagePropagated(requestId: tstr, messageHash: tstr, timestamp: int)
+  event messageReceived(messageHash: tstr, contentTopic: tstr, payload: bstr, timestamp: int)
+  event connectionStateChanged(connectionStatus: tstr, timestamp: int)
+  event nodeStarted(success: bool, message: tstr, timestamp: int)
+  event nodeStopped(success: bool, message: tstr, timestamp: int)
+}

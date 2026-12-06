@@ -54,6 +54,12 @@ private:
     void savePins();                                 // #14 persist pinned set to QSettings
     bool subscribeTopic(const QString& topic);
     void publishDeps();   // #55 detect tor/ffplay + torsocks(Linux)/privoxy(mac) on PATH → depsJson
+    // RLN badge: read delivery_module.rlnState + rln_module.get_membership_state (strictly read-only:
+    // never createNode/start for this, never register or fund) and publish rlnJson.
+    void refreshRln();
+    void readRlnMemberships(const QJsonObject& rlnState);
+    void publishRln(const QVariantMap& relay, const QVariantMap& mix);
+    qint64 rlnTryingFor(const QString& registryId, const QVariantMap& row);
     QString bundledBin(const QString& name) const;                 // #75 <moduleDir>/bin/<name> if present+exec, else ""
     QString resolveBin(const QString& name, const char* envVar) const;  // #75 override → bundled → PATH
     QString directoryTopic() const;
@@ -99,6 +105,13 @@ private:
     int  m_localPollWait = 0;
     LocalAnnounce::Reply m_localLast = LocalAnnounce::Reply::Unavailable;
     bool m_localAnswered = false;   // diag the first answer even when it matches m_localLast
+    // RLN badge poll: one read in flight at a time; when this app first saw each registry delegating.
+    QTimer* m_rlnTimer = nullptr;
+    bool    m_rlnInFlight = false;
+    qint64  m_rlnStartedMs = 0;   // when the read in flight started (a lost reply frees the poll after a cap)
+    quint64 m_rlnGen = 0;         // the read in flight; a reply from an abandoned read is dropped
+    QString m_rlnLastState;
+    QHash<QString, qint64> m_rlnDelegatingSinceMs;
     bool m_resubscribedOnConnect = false;   // #116 renew subscriptions once the node first reports Connected
     QSet<QString> m_subscribed;
 
