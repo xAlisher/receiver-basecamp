@@ -6,6 +6,7 @@
 #include <QStringList>
 
 #include <algorithm>
+#include <initializer_list>
 #include <vector>
 
 namespace rln_status {
@@ -89,6 +90,8 @@ QVariantMap topUpRow(const QJsonObject& p)
     const QString why = str(p, "fallback_reason");
     if (!why.isEmpty())
         r.insert(QStringLiteral("note"), QStringLiteral("Why not free: %1").arg(why));
+    r.insert(QStringLiteral("hint"), fallbackHint(why));
+    r.insert(QStringLiteral("hintClass"), fallbackHintClass(why));
     return r;
 }
 
@@ -123,8 +126,15 @@ QVariantMap provisioningRow(const QJsonObject& p, qint64 tryingForSec)
                    QStringLiteral("The node reports a step this app doesn't know: \"%1\".").arg(step));
     }
     r.insert(QStringLiteral("step"), step);
-    if (!why.isEmpty())
+    if (!why.isEmpty()) {
         r.insert(QStringLiteral("note"), QStringLiteral("Last try: %1").arg(why));
+        // Delegating with a fallback reason: the free route already failed once; say what to do.
+        // Still looking with no fallback yet: no hint, the row's own text is enough.
+        if (step == QLatin1String("delegating")) {
+            r.insert(QStringLiteral("hint"), fallbackHint(why));
+            r.insert(QStringLiteral("hintClass"), fallbackHintClass(why));
+        }
+    }
     return r;
 }
 
@@ -144,7 +154,7 @@ QVariantMap rowBeforeQuery(const QJsonObject& rlnState, Registry which, bool nod
 {
     const QString notStarted = QStringLiteral("Not started");
     if (!nodeCreated)
-        return row(kNotStarted, notStarted, QStringLiteral("The messaging node isn't running yet."));
+        return row(kNotStarted, notStarted, QStringLiteral("The messaging node isn't running yet. Receiver starts it when it opens. This panel updates by itself."));
 
     const QString state = str(rlnState, "state");
     const QString message = str(rlnState, "message");
@@ -232,8 +242,12 @@ QVariantMap rowFromMembership(const QString& answer, int epochSizeSec, qint64 tr
     if (state == QLatin1String("unknown")) {
         if (o.value(QStringLiteral("provisioning")).isObject())
             return provisioningRow(o.value(QStringLiteral("provisioning")).toObject(), tryingForSec);
-        return row(kNotStarted, QStringLiteral("No membership"),
-                   QStringLiteral("The node has none for this registry and isn't getting one."));
+    {
+        QVariantMap r = row(kNotStarted, QStringLiteral("No membership"),
+                            QStringLiteral("The node has none for this registry and isn't getting one."));
+        r.insert(QStringLiteral("noMembership"), true);  // holdNoMembership keys on this
+        return r;
+    }
     }
     return row(kUnknown, QStringLiteral("Unknown"),
                QStringLiteral("The node reports a membership state this app doesn't know: \"%1\".").arg(state));
@@ -279,6 +293,8 @@ QVariantMap badge(const QVariantMap& relay, const QVariantMap& mix)
         const QString kind = r.value(kindKey).toString();
         if (kind.isEmpty())
             return 0;  // no answer yet
+        if (kind == QLatin1String(kChecking))
+            return 6;  // a held "No membership": ranks as "none" here, then reads "checking" below
         if (kind == QLatin1String(kTopUp))
             return 1;
         if (kind == QLatin1String(kRefused))
@@ -298,8 +314,64 @@ QVariantMap badge(const QVariantMap& relay, const QVariantMap& mix)
         // Relay active and Mix with none and none coming: say so, rather than "none" for the whole node.
         level = (relayLevel == 8 && mixLevel == 6) ? 7 : std::min(level, mixLevel);
     }
+    // A held "No membership" reads "checking" only where the badge would otherwise say none, relay
+    // only or active; a row that needs more (funds, refused, finding an allocator…) still shows.
+    const QString checking = QString::fromLatin1(kChecking);
+    const bool held = relay.value(kindKey).toString() == checking
+                      || (!mix.value(QStringLiteral("unused")).toBool() && mix.value(kindKey).toString() == checking);
+    if (held && level >= 6)
+        level = 0;
     return {{QStringLiteral("state"), QString::fromLatin1(kLevels[level].state)},
             {QStringLiteral("label"), QString::fromUtf8(kLevels[level].label)}};
+}
+
+QString fallbackHintClass(const QString& reason)
+{
+    const QString r = reason.toLower();
+    auto any = [&r](std::initializer_list<const char*> needles) {
+        for (const char* n : needles)
+            if (r.contains(QLatin1String(n)))
+                return true;
+        return false;
+    };
+    if (any({"credential already used"}))
+        return QStringLiteral("credential_used");
+    if (any({"timeout", "timed out", "no answer within"}))
+        return QStringLiteral("timeout");
+    if (any({"no allocator yet", "not joined", "no allocator found", "failed to lookup", "dial failed"}))
+        return QStringLiteral("not_found");
+    return QStringLiteral("other");
+}
+
+QString fallbackHint(const QString& reason)
+{
+    const QString c = fallbackHintClass(reason);
+    if (c == QLatin1String("credential_used"))
+        return QStringLiteral("This node already used its free membership. Top up to register.");
+    if (c == QLatin1String("timeout"))
+        return QStringLiteral("The allocator didn't answer in time, and it may have used up this node's free "
+                              "membership already. Top up to register now.");
+    if (c == QLatin1String("not_found"))
+        return QStringLiteral("Still looking for an allocator. It retries every minute. You can also top up to "
+                              "register now.");
+    return QStringLiteral("Top up to register now. Restarting Basecamp and opening an app that sends messages "
+                          "tries the allocator again.");
+}
+
+qint64 noMembershipSince(const QVariantMap& row, qint64 prevSinceMs, qint64 nowMs)
+{
+    if (!row.value(QStringLiteral("noMembership")).toBool())
+        return -1;
+    return prevSinceMs >= 0 ? prevSinceMs : nowMs;
+}
+
+QVariantMap holdNoMembership(const QVariantMap& row, qint64 sinceMs, qint64 nowMs, qint64 graceMs)
+{
+    if (!row.value(QStringLiteral("noMembership")).toBool() || sinceMs < 0 || nowMs - sinceMs >= graceMs)
+        return row;
+    return {{QStringLiteral("kind"), QString::fromLatin1(kChecking)},
+            {QStringLiteral("title"), QStringLiteral("Checking")},
+            {QStringLiteral("detail"), QStringLiteral("Checking RLN\u2026")}};
 }
 
 QString tokensFromBaseUnits(const QString& baseUnits)

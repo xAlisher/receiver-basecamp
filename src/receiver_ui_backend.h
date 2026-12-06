@@ -60,6 +60,7 @@ private:
     void readRlnMemberships(const QJsonObject& rlnState);
     void publishRln(const QVariantMap& relay, const QVariantMap& mix);
     qint64 rlnTryingFor(const QString& registryId, const QVariantMap& row);
+    QVariantMap rlnHoldNoMembership(const QString& registryId, const QVariantMap& row);
     QString bundledBin(const QString& name) const;                 // #75 <moduleDir>/bin/<name> if present+exec, else ""
     QString resolveBin(const QString& name, const char* envVar) const;  // #75 override → bundled → PATH
     QString directoryTopic() const;
@@ -112,6 +113,7 @@ private:
     quint64 m_rlnGen = 0;         // the read in flight; a reply from an abandoned read is dropped
     QString m_rlnLastState;
     QHash<QString, qint64> m_rlnDelegatingSinceMs;
+    QHash<QString, qint64> m_rlnNoneSinceMs;   // when each registry first read "No membership" (the 60 s hold)
     bool m_resubscribedOnConnect = false;   // #116 renew subscriptions once the node first reports Connected
     QSet<QString> m_subscribed;
 

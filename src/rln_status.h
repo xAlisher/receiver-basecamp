@@ -30,6 +30,10 @@ inline constexpr const char* kTopUp = "topup";            // waiting for the pay
 inline constexpr const char* kRefused = "refused";        // the node gave up, or it failed
 inline constexpr const char* kNotStarted = "notStarted";  // RLN isn't up (or no node yet)
 inline constexpr const char* kUnknown = "unknown";        // an answer this app can't read
+inline constexpr const char* kChecking = "checking";      // a new "No membership", held (holdNoMembership)
+
+// How long a registry may read "No membership" while the node is Ready before the row says so.
+inline constexpr qint64 kNoneGraceMs = 60000;
 
 struct Scope {
     QString registryId;
@@ -61,7 +65,8 @@ QVariantMap sharedTopUp(const QVariantMap& messaging, const QVariantMap& mix);
 // needs the person most; "active" only when every row in use is active (fail closed: an unknown,
 // missing or unreadable row never reads as active).
 //   state       label (the view upper-cases it)   when
-//   checking    RLN: checking                      a row has no answer yet
+//   checking    RLN: checking                      a row has no answer yet, or a held "No membership"
+//                                                  (holdNoMembership) where it would say none/relay only
 //   funds       RLN: needs funds                   a row waits for its payer to be funded
 //   refused     RLN: refused                       registration refused, failed, expired or removed
 //   allocator   RLN: finding allocator             a row is looking for an allocator (delegating)
@@ -71,6 +76,27 @@ QVariantMap sharedTopUp(const QVariantMap& messaging, const QVariantMap& mix);
 //   relayOnly   RLN: relay only                    Relay active, Mix has none and none coming
 //   active      RLN ✓                              every row in use is active
 QVariantMap badge(const QVariantMap& relay, const QVariantMap& mix);
+
+// --- funded-fallback hint (shared spec, same wording in rln_ui, receiver_ui, feedback_ui) ---
+// provisioning.fallback_reason is free text (rln_module has no reason code yet:
+// logos-co/logos-rln-module#7), so it is matched case-insensitively, in this order:
+//   credential_used  "credential already used"
+//   timeout          "timeout", "timed out", "no answer within"
+//   not_found        "no allocator yet", "not joined", "no allocator found", "failed to lookup", "dial failed"
+//   other            anything else, or empty
+// Only "other" mentions a restart, and never as a promise (G8).
+QString fallbackHintClass(const QString& reason);
+QString fallbackHint(const QString& reason);
+
+// --- "No membership" hold ---
+// The node provisions its registries one after another: right after Relay turns active, Mix reads
+// "unknown" with no provisioning ("No membership") for ~10 s before its own allocator search starts.
+// noMembershipSince: when this registry first read "No membership" in its current run, given the
+// previous value (-1 = none); -1 again for any other row, so a state change resets the timer.
+// holdNoMembership: within graceMs of that, the row reads "Checking" (kind checking, badge
+// "RLN: checking"); after it, or for any other row, the row passes through unchanged.
+qint64 noMembershipSince(const QVariantMap& row, qint64 prevSinceMs, qint64 nowMs);
+QVariantMap holdNoMembership(const QVariantMap& row, qint64 sinceMs, qint64 nowMs, qint64 graceMs = kNoneGraceMs);
 
 // --- helpers, exposed for tests ---
 

@@ -524,7 +524,7 @@ Item {
             LogosBadge {
                 objectName: regRow.objectName + ".badge"
                 text: ({ active: "Active", automatic: "In progress", topup: "Top-up needed",
-                         refused: "Refused", notStarted: "Not started" })[regRow.kind] || (regRow.kind ? "Unknown" : "Checking")
+                         refused: "Refused", notStarted: "Not started", checking: "Checking" })[regRow.kind] || (regRow.kind ? "Unknown" : "Checking")
                 color: regRow.kind === "active" ? root.ok
                      : regRow.kind === "automatic" ? root.standby
                      : (regRow.kind === "topup" || regRow.kind === "refused") ? Theme.palette.error
@@ -579,6 +579,15 @@ Item {
             text: regRow.row.note || ""
             color: root.textMuted; font.pixelSize: Theme.typography.secondaryText
             wrapMode: Text.WrapAtWordBoundaryOrAnywhere
+        }
+        // What to do about the funded fallback, worded by the backend from fallback_reason (rln_status::fallbackHint).
+        LogosText {
+            objectName: regRow.objectName + ".hint"
+            Layout.fillWidth: true
+            visible: text.length > 0
+            text: regRow.row.hint || ""
+            color: root.textSecondary; font.pixelSize: Theme.typography.secondaryText
+            wrapMode: Text.WordWrap
         }
     }
 

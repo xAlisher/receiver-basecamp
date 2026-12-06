@@ -102,8 +102,8 @@ int main()
     {
         CHECK_EQ(kind(rowBeforeQuery({}, Registry::Messaging, false)), kNotStarted);
         // no node yet: both rows say so
-        CHECK_EQ(field(rowBeforeQuery({}, Registry::Messaging, false), "detail"), "The messaging node isn't running yet.");
-        CHECK_EQ(field(rowBeforeQuery({}, Registry::Mix, false), "detail"), "The messaging node isn't running yet.");
+        CHECK_EQ(field(rowBeforeQuery({}, Registry::Messaging, false), "detail"), "The messaging node isn't running yet. Receiver starts it when it opens. This panel updates by itself.");
+        CHECK_EQ(field(rowBeforeQuery({}, Registry::Mix, false), "detail"), "The messaging node isn't running yet. Receiver starts it when it opens. This panel updates by itself.");
         CHECK(!rowBeforeQuery({}, Registry::Mix, false).contains("unused"));
         // a stale rlnState from before (or a Disabled one) doesn't override "no node"
         CHECK_EQ(kind(rowBeforeQuery(ready, Registry::Messaging, false)), kNotStarted);
@@ -322,6 +322,102 @@ int main()
         CHECK_EQ(st(active, noNode), "relayOnly");
         CHECK_EQ(st(delegating, none), "allocator");
         CHECK_EQ(st(none, delegating), "allocator");
+    }
+
+    // --- funded-fallback hint (shared spec): every class, real fallback_reason strings ---
+    {
+        const QString timeoutReason = QStringLiteral(
+            "allocation_failed: 12D3KooWGx: protocolRequest: protocolRequest: read failed: Failed to read LP from stream: timeout");
+        const QString credentialReason = QStringLiteral(
+            "allocation_failed: no allocator granted and none is configured: 12D3KooWGx: credential already used: e7224061:peer-any:0025");
+        CHECK_EQ(fallbackHintClass(timeoutReason), "timeout");
+        CHECK_EQ(fallbackHintClass(credentialReason), "credential_used");
+        CHECK_EQ(fallbackHintClass("discovery: no allocator yet (50 peers)"), "not_found");
+        CHECK_EQ(fallbackHintClass("discovery not joined (0 peers)"), "not_found");
+        CHECK_EQ(fallbackHintClass(""), "other");
+        // order: a reason with both says credential_used; case-insensitive; the other timeout words
+        CHECK_EQ(fallbackHintClass("Credential Already Used after a TIMEOUT"), "credential_used");
+        CHECK_EQ(fallbackHintClass("request Timed Out"), "timeout");
+        CHECK_EQ(fallbackHintClass("no answer within 30 s"), "timeout");
+        CHECK_EQ(fallbackHintClass("no allocator found"), "not_found");
+        CHECK_EQ(fallbackHintClass("Failed to lookup peer"), "not_found");
+        CHECK_EQ(fallbackHintClass("dial failed: refused"), "not_found");
+        CHECK_EQ(fallbackHintClass("registry contract reverted"), "other");
+        CHECK_EQ(fallbackHint(credentialReason), "This node already used its free membership. Top up to register.");
+        CHECK_EQ(fallbackHint(timeoutReason),
+                 "The allocator didn't answer in time, and it may have used up this node's free membership already. "
+                 "Top up to register now.");
+        CHECK_EQ(fallbackHint("discovery not joined (0 peers)"),
+                 "Still looking for an allocator. It retries every minute. You can also top up to register now.");
+        CHECK_EQ(fallbackHint(""),
+                 "Top up to register now. Restarting Basecamp and opening an app that sends messages tries the allocator again.");
+        // G8: only "other" mentions a restart
+        for (const QString& r : {timeoutReason, credentialReason, QStringLiteral("discovery: no allocator yet (50 peers)")})
+            CHECK(!fallbackHint(r).contains("Restart"));
+
+        // on the rows: a top-up always carries the hint (no reason = other), after the "Why not free" note
+        const QVariantMap plain = rowFromMembership(funding(""), 600, 0);
+        CHECK_EQ(field(plain, "hintClass"), "other");
+        const QVariantMap used = rowFromMembership(
+            funding(QStringLiteral(R"(,"fallback_reason":"%1")").arg(credentialReason)), 600, 0);
+        CHECK_EQ(field(used, "hintClass"), "credential_used");
+        CHECK_EQ(field(used, "note"), "Why not free: " + credentialReason);
+        CHECK_EQ(field(used, "hint"), "This node already used its free membership. Top up to register.");
+        // an unreadable top-up gets no hint (nothing to send yet)
+        CHECK(!rowFromMembership(funding("").replace(kPayer, QStringLiteral("x")), 600, 0).contains("hint"));
+        // delegating with a fallback reason: "Last try" note plus the hint
+        const QVariantMap again = rowFromMembership(
+            QStringLiteral(R"({"state":"unknown","provisioning":{"step":"delegating","fallback_reason":"%1"}})").arg(timeoutReason), 600, 0);
+        CHECK_EQ(field(again, "note"), "Last try: " + timeoutReason);
+        CHECK_EQ(field(again, "hintClass"), "timeout");
+        // still delegating with no fallback yet: no hint
+        const QVariantMap looking = rowFromMembership(R"({"state":"unknown","provisioning":{"step":"delegating"}})", 600, 0);
+        CHECK(!looking.contains("hint"));
+        // other steps never carry it
+        CHECK(!rowFromMembership(R"({"state":"unknown","provisioning":{"step":"registering","fallback_reason":"timeout"}})", 600, 0)
+                   .contains("hint"));
+    }
+
+    // --- "No membership" hold: Checking for 60 s after a registry first reads it, then as before ---
+    {
+        CHECK(kNoneGraceMs == 60000);
+        const QVariantMap none = rowFromMembership(R"({"state":"unknown","registry_id":"m"})", 10, 0);
+        CHECK_EQ(field(none, "title"), "No membership");
+        const QVariantMap relayActive = rowFromMembership(fixture("miner-messaging-active.json"), 600, 0);
+        const QVariantMap delegating = rowFromMembership(R"({"state":"unknown","provisioning":{"step":"delegating"}})", 10, 0);
+
+        qint64 since = noMembershipSince(none, -1, 1000);  // first read
+        CHECK(since == 1000);
+        since = noMembershipSince(none, since, 11000);      // next poll keeps the start
+        CHECK(since == 1000);
+        // within 60 s: checking (row and badge)
+        const QVariantMap held = holdNoMembership(none, since, 1000 + 20000);
+        CHECK_EQ(kind(held), kChecking);
+        CHECK_EQ(field(held, "title"), "Checking");
+        CHECK_EQ(field(held, "detail"), QString::fromUtf8("Checking RLN…"));
+        CHECK_EQ(badge(relayActive, held).value("label").toString(), "RLN: checking");
+        CHECK_EQ(badge(relayActive, held).value("state").toString(), "checking");
+        // a held row never hides one that needs more: Relay still finding an allocator wins
+        CHECK_EQ(badge(delegating, held).value("state").toString(), "allocator");
+        CHECK_EQ(badge(held, delegating).value("state").toString(), "allocator");
+        CHECK_EQ(badge(held, held).value("state").toString(), "checking");
+        QVariantMap mixUnused = rowBeforeQuery(QJsonObject{{"state", "Ready"}, {"registryId", "r"}, {"rlnIdentifier", "i"}},
+                                               Registry::Mix, true);
+        CHECK(mixUnused.value("unused").toBool());
+        CHECK_EQ(badge(held, mixUnused).value("state").toString(), "checking");
+        // after 60 s: no membership, as before (relay active + Mix none = relay only)
+        const QVariantMap after = holdNoMembership(none, since, 1000 + kNoneGraceMs);
+        CHECK_EQ(field(after, "title"), "No membership");
+        CHECK_EQ(badge(relayActive, after).value("state").toString(), "relayOnly");
+        // a state change resets the timer: a later "No membership" starts a new 60 s
+        since = noMembershipSince(delegating, since, 70000);
+        CHECK(since == -1);
+        CHECK_EQ(kind(holdNoMembership(delegating, since, 70000)), kAutomatic);  // other rows pass through
+        since = noMembershipSince(none, since, 200000);
+        CHECK(since == 200000);
+        CHECK_EQ(kind(holdNoMembership(none, since, 230000)), kChecking);
+        // only the membership answer's "No membership" is held, not the before-query rows
+        CHECK(noMembershipSince(rowBeforeQuery({}, Registry::Messaging, false), -1, 1) == -1);
     }
 
     if (failures) {

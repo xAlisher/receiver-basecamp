@@ -765,6 +765,7 @@ void ReceiverUiBackend::refreshRln()
         // Not Ready: is there a node at all? getConnectionStatus fails before createNode has run.
         modules().delivery_module.getConnectionStatusAsyncResult([this, gen, state](logos::AsyncResult<LogosResult> c) {
             if (gen != m_rlnGen) return;
+            m_rlnNoneSinceMs.clear();   // not Ready: a later "No membership" starts a new hold
             const bool nodeCreated = c.ok() && c.value.success;
             publishRln(rln_status::rowBeforeQuery(state, rln_status::Registry::Messaging, nodeCreated),
                        rln_status::rowBeforeQuery(state, rln_status::Registry::Mix, nodeCreated));
@@ -798,6 +799,7 @@ void ReceiverUiBackend::readRlnMemberships(const QJsonObject& rlnState)
                     out = rln_status::rowFromMembership(r.value, scope.epochSizeSec,
                                                         rlnTryingFor(scope.registryId, first));
                 }
+                out = rlnHoldNoMembership(scope.registryId, out);
                 finish();
             }, Timeout(kRlnMembershipMs));
     }
@@ -813,6 +815,18 @@ qint64 ReceiverUiBackend::rlnTryingFor(const QString& registryId, const QVariant
     const qint64 since = m_rlnDelegatingSinceMs.value(registryId, now);
     m_rlnDelegatingSinceMs.insert(registryId, since);
     return (now - since) / 1000;
+}
+
+// The node provisions its registries one after another; right after Relay turns active, Mix reads
+// "No membership" for ~10 s before its own search starts. Hold that as "Checking" for 60 s from when
+// this registry first read it (reset on any other answer), then show it as it is (rln_status).
+QVariantMap ReceiverUiBackend::rlnHoldNoMembership(const QString& registryId, const QVariantMap& row)
+{
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    const qint64 since = rln_status::noMembershipSince(row, m_rlnNoneSinceMs.value(registryId, -1), now);
+    if (since < 0) m_rlnNoneSinceMs.remove(registryId);
+    else m_rlnNoneSinceMs.insert(registryId, since);
+    return rln_status::holdNoMembership(row, since, now);
 }
 
 void ReceiverUiBackend::publishRln(const QVariantMap& relay, const QVariantMap& mix)
