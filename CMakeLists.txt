@@ -21,6 +21,8 @@ logos_module(
         src/station_identity.cpp
         src/station_crypto.h
         src/station_crypto.cpp
+        src/station_registry.h
+        src/station_registry.cpp
     INCLUDE_DIRS
         src
     LINK_LIBRARIES
