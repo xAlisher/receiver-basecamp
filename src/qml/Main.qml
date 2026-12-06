@@ -171,11 +171,13 @@ Item {
     // #118 local = broadcast by the Booth of THIS Basecamp (read from radio_module, not the network).
     function hostLine(host, privacy, fingerprint, keySource, local) {
         var fp = (fingerprint && fingerprint.length) ? " · " + fingerprint : ""
-        var mine = local ? "This Basecamp · " : ""
-        if ((privacy || "").toLowerCase() === "onion")
-            return mine + "IP hidden by Tor" + fp        // all Tor stations: "IP hidden by Tor · <fingerprint>"
+        var onion = (privacy || "").toLowerCase() === "onion"
+        if (local)                                   // #118 "This Basecamp" stands in for the host label
+            return "This Basecamp" + (onion ? " · IP hidden by Tor" : "") + fp
+        if (onion)
+            return "IP hidden by Tor" + fp        // all Tor stations: "IP hidden by Tor · <fingerprint>"
         var h = (host && host.length) ? host : "anonymous"
-        return mine + h + (privacy ? " · " + privacy : "") + fp
+        return h + (privacy ? " · " + privacy : "") + fp
     }
     function playingHostLine() {
         var ss = root.stations()
