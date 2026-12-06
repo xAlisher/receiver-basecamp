@@ -98,6 +98,7 @@ private:
     bool m_localPollInFlight = false;
     int  m_localPollWait = 0;
     LocalAnnounce::Reply m_localLast = LocalAnnounce::Reply::Unavailable;
+    bool m_localAnswered = false;   // diag the first answer even when it matches m_localLast
     bool m_resubscribedOnConnect = false;   // #116 renew subscriptions once the node first reports Connected
     QSet<QString> m_subscribed;
 

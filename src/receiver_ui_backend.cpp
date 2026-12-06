@@ -679,7 +679,7 @@ void ReceiverUiBackend::pollLocalStation()
         }
         QJsonObject announce;
         const LocalAnnounce::Reply reply = LocalAnnounce::parse(res.ok(), res.value, announce);
-        if (reply != m_localLast) {
+        if (reply != m_localLast || !m_localAnswered) {   // the first answer and every change
             diag(QStringLiteral("local station: %1%2").arg(
                 reply == LocalAnnounce::Reply::Announce ? QStringLiteral("Booth is announcing")
                 : reply == LocalAnnounce::Reply::NotBroadcasting ? QStringLiteral("Booth answered, not broadcasting")
@@ -687,6 +687,7 @@ void ReceiverUiBackend::pollLocalStation()
                 res.ok() ? QString() : QStringLiteral(" (%1: %2)").arg(QString::fromStdString(res.error.code),
                                                                         QString::fromStdString(res.error.message).left(120))));
             m_localLast = reply;
+            m_localAnswered = true;
         }
         if (reply == LocalAnnounce::Reply::Announce) {
             applyAnnounce(announce, StationRegistry::Source::Local);
