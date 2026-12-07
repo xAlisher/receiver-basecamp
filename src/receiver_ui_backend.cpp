@@ -32,6 +32,8 @@
 namespace {
 constexpr int    kTtlMs       = 45000;   // drop a station after 45s without a heartbeat (3 missed beats)
 constexpr int    kPruneMs     = 5000;
+constexpr int    kLocalCallMs   = 3000;  // #118 bound on one radio_module.getLocalAnnounce call
+constexpr int    kLocalIdleTicks = 5;    // #118 after an unusable answer, skip this many prune ticks (~30 s)
 constexpr int    kMaxPlayRetry = 2;      // auto-retries after ffplay self-exits before giving up (#12)
 constexpr qint64 kStablePlayMs = 45000;  // played this long before exiting ⇒ was healthy → reset retry budget
 constexpr int    kRetryBackoffMs = 1500; // brief backoff before a retry (let the reaped Tor's port free)
@@ -621,109 +623,95 @@ void ReceiverUiBackend::ingestAnnounce(const QVariant& payload)
         json = plain;
     }
 
-    const QJsonObject o = QJsonDocument::fromJson(json).object();
-    const QString name = o.value(QStringLiteral("name")).toString();
-    if (name.isEmpty()) { diag(QStringLiteral("ingest drop: no name field — keys=[%1]").arg(QStringList(o.keys()).join(QLatin1Char(',')))); return; }
+    applyAnnounce(QJsonDocument::fromJson(json).object(), StationRegistry::Source::Network);
+}
 
-    Station s;
-    s.name      = name;
-    s.host      = o.value(QStringLiteral("hostLabel")).toString();
-    s.streamUrl = o.value(QStringLiteral("streamUrl")).toString();
-    // Detect onion from the stream URL (the announce doesn't carry a privacy field) so the UI shows
-    // "IP hidden by Tor" instead of the "anonymous" host label. Falls back to any announced privacy.
-    s.privacy   = isOnionUrl(s.streamUrl) ? QStringLiteral("onion") : o.value(QStringLiteral("privacy")).toString();
-    s.topic     = o.value(QStringLiteral("announceTopic")).toString();
-    // #40 now-playing: attacker-controllable announce data — cap length + strip control chars before render
-    s.nowPlaying = o.value(QStringLiteral("nowPlaying")).toString()
-                     .remove(QRegularExpression(QStringLiteral("[\\x00-\\x1F\\x7F]"))).left(120);
-    s.description = o.value(QStringLiteral("description")).toString()   // fallback when no now-playing
-                     .remove(QRegularExpression(QStringLiteral("[\\x00-\\x1F\\x7F]"))).left(200);
-    s.lastSeenMs = QDateTime::currentMSecsSinceEpoch();
-
-    // #13 verify station identity. v:2 carries pubkey + sig over the canonical (sig-less) announce bytes;
-    // an invalid signature is a forgery/tamper → DROP. v:1 (unsigned) is kept as anonymous/unverified.
-    const int ver = o.value(QStringLiteral("v")).toInt(1);
-    const QString pubkey = o.value(QStringLiteral("pubkey")).toString();
-    const QString sig    = o.value(QStringLiteral("sig")).toString();
-    if (ver >= 2 && !pubkey.isEmpty() && !sig.isEmpty()) {
-        QJsonObject signedObj = o;
-        signedObj.remove(QStringLiteral("sig"));
-        const QByteArray canon = QJsonDocument(signedObj).toJson(QJsonDocument::Compact);
-        if (!StationIdentity::verify(pubkey, sig, canon)) {
-            diag(QStringLiteral("ingest drop: BAD SIGNATURE for \"%1\" v=%2 pubkey=%3… canon=%4B")
-                     .arg(s.name).arg(ver).arg(pubkey.left(16)).arg(canon.size()));
-            log("dropped forged announce for \"" + s.name + "\" (bad signature)");
-            return;
-        }
-        // #112 drop replays. Old announces (validly signed, minutes old) get re-gossiped once the relay's
-        // duplicate cache has forgotten them; taking the last-arrived one made now-playing flip every second
-        // between the current and earlier tracks (seen 2026-10-07: 42 announces in 45 s, seq 10792..10990
-        // interleaved). seq/startedAt are inside the verified bytes, so ordering can't be forged without the key.
-        // A Booth restart gets a new startedAt, so its seq starting over is still accepted.
-        s.startedAt = signedObj.value(QStringLiteral("startedAt")).toVariant().toLongLong();
-        s.seq       = signedObj.value(QStringLiteral("seq")).toVariant().toLongLong();
-        // #114 compare against a per-station HIGH-WATER mark (pubkey + stream path), not the current list entry:
-        // the entry is pruned after 45 s and is keyed by name, so a replayed announce from an earlier session
-        // (e.g. before a rename) arrived "new" and brought the old name back every few minutes.
-        const QString hwKey = pubkey + QLatin1Char('|') + signedObj.value(QStringLiteral("path")).toString();
-        const auto hw = m_highWater.constFind(hwKey);
-        if (hw != m_highWater.constEnd() && s.seq > 0
-            && (s.startedAt < hw->first || (s.startedAt == hw->first && s.seq <= hw->second))) {
-            diag(QStringLiteral("ingest drop: stale/replayed announce for \"%1\" seq=%2 startedAt=%3 (have %4/%5)")
-                     .arg(s.name).arg(s.seq).arg(s.startedAt).arg(hw->second).arg(hw->first));
-            return;
-        }
-        if (m_highWater.size() > 2000) m_highWater.clear();   // bound memory; a reset only re-learns order
-        m_highWater.insert(hwKey, qMakePair(s.startedAt, s.seq));
-        s.path = signedObj.value(QStringLiteral("path")).toString();
-        s.pubkey      = pubkey;
-        s.fingerprint = StationIdentity::fingerprint(pubkey);
-        s.keySource   = signedObj.value(QStringLiteral("keySource")).toString();  // #4 trusted (inside the verified bytes)
-        s.verified    = true;
-        // #14 keep a pinned station's last-known name/topic fresh (so it shows the right name while offline).
-        if (m_pinnedMeta.contains(pubkey)) {
-            QJsonObject m = m_pinnedMeta.value(pubkey);
-            m["name"] = s.name; m["topic"] = s.topic; m["streamUrl"] = s.streamUrl;
-            m["privacy"] = s.privacy; m["fingerprint"] = s.fingerprint;
-            m_pinnedMeta.insert(pubkey, m);
-            savePins();
-        }
+// Verify + list one decoded announce (network, or #118 this Basecamp's own Booth), then the side effects:
+// pinned-station metadata, the activity log, Tor prewarm on discovery, and the published list.
+void ReceiverUiBackend::applyAnnounce(const QJsonObject& o, StationRegistry::Source source)
+{
+    const bool local = source == StationRegistry::Source::Local;
+    const StationRegistry::Result r = m_registry.ingest(o, source, QDateTime::currentMSecsSinceEpoch());
+    if (!r.accepted) {
+        diag(QStringLiteral("ingest drop%1: %2").arg(local ? QStringLiteral(" (local)") : QString(), r.reason));
+        if (r.reason.startsWith(QLatin1String("BAD SIGNATURE")))
+            log("dropped forged announce for \"" + o.value(QStringLiteral("name")).toString() + "\" (bad signature)");
+        return;
     }
-
-    // #114 a signed station is its key + stream path, not its name: renaming it replaces the entry instead
-    // of leaving the old name listed next to the new one.
-    const QString key = (s.verified && !s.pubkey.isEmpty())
-        ? s.topic + QStringLiteral("|pk:") + s.pubkey + QLatin1Char('|') + s.path
-        : s.topic + QLatin1Char('|') + s.name;
-    const auto prev = m_stations.constFind(key);
-    const bool isNew = prev == m_stations.constEnd();
-    if (!isNew && prev->name != s.name) log("\"" + prev->name + "\" is now \"" + s.name + "\"");
-    m_stations.insert(key, s);
-    diag(QStringLiteral("ingest ok: \"%1\" verified=%2 topic=%3 url=%4")
-             .arg(s.name).arg(s.verified ? "yes" : "no").arg(s.topic, s.streamUrl.left(40)));
-    if (isNew) {
-        log("discovered \"" + s.name + "\"");
+    const Station s = m_registry.stations().value(r.key);
+    // #14 keep a pinned station's last-known name/topic fresh (so it shows the right name while offline).
+    if (s.verified && m_pinnedMeta.contains(s.pubkey)) {
+        QJsonObject m = m_pinnedMeta.value(s.pubkey);
+        m["name"] = s.name; m["topic"] = s.topic; m["streamUrl"] = s.streamUrl;
+        m["privacy"] = s.privacy; m["fingerprint"] = s.fingerprint;
+        m_pinnedMeta.insert(s.pubkey, m);
+        savePins();
+    }
+    if (!r.isNew && r.previousName != s.name) log("\"" + r.previousName + "\" is now \"" + s.name + "\"");
+    diag(QStringLiteral("ingest ok%1: \"%2\" verified=%3 topic=%4 url=%5")
+             .arg(local ? QStringLiteral(" (local)") : QString(), s.name,
+                  s.verified ? QStringLiteral("yes") : QStringLiteral("no"), s.topic, s.streamUrl.left(40)));
+    if (r.isNew) {
+        log((local ? QStringLiteral("this Basecamp is broadcasting \"") : QStringLiteral("discovered \"")) + s.name + "\"");
         prewarm(s.streamUrl);   // #28 warm this onion's rendezvous circuit on discovery → fast first play (no hover)
     }
     publishStations();
 }
 
+// #118 Booth in THIS Basecamp shares our delivery node, and a node never receives its own sends, so its
+// announce never reaches us over the network. Ask radio_module for it instead (an optional dependency:
+// never loaded or installed because of us), and run it through the same checks as a network announce.
+//   Announce        → ingest it, marked as this Basecamp's station (dedups with any network copy by key)
+//   NotBroadcasting → Booth answered "nothing on air": drop our local station now
+//   Unavailable     → no radio_module, an older one without the method, or an unusable reply: no local
+//                     station (fail closed), and poll less often. A timeout changes nothing: the entry, if
+//                     any, keeps its last-seen time and expires with the normal TTL.
+void ReceiverUiBackend::pollLocalStation()
+{
+    if (!isContextReady() || m_localPollInFlight) return;
+    if (m_localPollWait > 0) { --m_localPollWait; return; }
+    m_localPollInFlight = true;
+    modules().radio_module.getLocalAnnounceAsyncResult([this](logos::AsyncResult<QString> res) {
+        m_localPollInFlight = false;
+        if (!res.ok() && res.error.code == "timeout") {
+            diag(QStringLiteral("local station: radio_module timed out"));
+            return;
+        }
+        QJsonObject announce;
+        const LocalAnnounce::Reply reply = LocalAnnounce::parse(res.ok(), res.value, announce);
+        if (reply != m_localLast || !m_localAnswered) {   // the first answer and every change
+            diag(QStringLiteral("local station: %1%2").arg(
+                reply == LocalAnnounce::Reply::Announce ? QStringLiteral("Booth is announcing")
+                : reply == LocalAnnounce::Reply::NotBroadcasting ? QStringLiteral("Booth answered, not broadcasting")
+                : QStringLiteral("no usable radio_module"),
+                res.ok() ? QString() : QStringLiteral(" (%1: %2)").arg(QString::fromStdString(res.error.code),
+                                                                        QString::fromStdString(res.error.message).left(120))));
+            m_localLast = reply;
+            m_localAnswered = true;
+        }
+        if (reply == LocalAnnounce::Reply::Announce) {
+            applyAnnounce(announce, StationRegistry::Source::Local);
+            return;
+        }
+        if (reply == LocalAnnounce::Reply::Unavailable) m_localPollWait = kLocalIdleTicks;
+        if (m_registry.removeLocal()) {
+            log("this Basecamp stopped broadcasting");
+            publishStations();
+        }
+    }, Timeout(kLocalCallMs));
+}
+
 void ReceiverUiBackend::pruneStations()
 {
-    const qint64 now = QDateTime::currentMSecsSinceEpoch();
-    bool changed = false;
-    for (auto it = m_stations.begin(); it != m_stations.end(); ) {
-        if (now - it.value().lastSeenMs > kTtlMs) { it = m_stations.erase(it); changed = true; }
-        else ++it;
-    }
-    if (changed) publishStations();
+    if (m_registry.prune(QDateTime::currentMSecsSinceEpoch(), kTtlMs)) publishStations();
+    pollLocalStation();   // #118 same tick: this Basecamp's own Booth
 }
 
 void ReceiverUiBackend::publishStations()
 {
     QJsonArray arr;
     const qint64 now = QDateTime::currentMSecsSinceEpoch();
-    for (const Station& s : m_stations) {
+    for (const Station& s : m_registry.stations()) {
         QJsonObject o;
         o["name"]      = s.name;
         o["host"]      = s.host;
@@ -736,6 +724,7 @@ void ReceiverUiBackend::publishStations()
         o["pubkey"]     = s.pubkey;
         o["fingerprint"] = s.fingerprint;
         o["keySource"]  = s.keySource;    // #4 keycard vs autogen (display)
+        o["local"]      = s.local;        // #118 broadcast by this Basecamp's Booth
         o["uptimeS"]   = (double)((now - s.lastSeenMs) / 1000);
         arr.append(o);
     }
@@ -744,7 +733,7 @@ void ReceiverUiBackend::publishStations()
     diag(QStringLiteral("publishStations: %1 station(s), publicTopic=\"%2\"%3")
              .arg(arr.size()).arg(publicTopic(),
                   arr.isEmpty() ? QString() : QStringLiteral(" topics=[%1]").arg([&]{
-                      QStringList t; for (const Station& st : m_stations) t << st.topic; return t.join(QLatin1Char(','));
+                      QStringList t; for (const Station& st : m_registry.stations()) t << st.topic; return t.join(QLatin1Char(','));
                   }())));
     setStationsJson(QString::fromUtf8(QJsonDocument(arr).toJson(QJsonDocument::Compact)));
     publishPinned();
@@ -756,7 +745,7 @@ QString ReceiverUiBackend::pinStation(QString pubkey)
     pubkey = pubkey.trimmed();
     if (pubkey.isEmpty()) return QStringLiteral("only verified stations can be pinned");
     QJsonObject meta{{"pubkey", pubkey}, {"fingerprint", StationIdentity::fingerprint(pubkey)}};
-    for (const Station& s : m_stations)
+    for (const Station& s : m_registry.stations())
         if (s.pubkey == pubkey) {
             meta["name"] = s.name; meta["topic"] = s.topic; meta["streamUrl"] = s.streamUrl; meta["privacy"] = s.privacy;
             break;
@@ -776,7 +765,7 @@ QString ReceiverUiBackend::unpinStation(QString pubkey)
     return QString();
 }
 
-// online = a live station currently carries this pubkey (m_stations is already TTL-pruned). Display fields
+// online = a live station currently carries this pubkey (the registry is already TTL-pruned). Display fields
 // come from the live announce when online, else the last-known persisted meta (shows the remembered name).
 void ReceiverUiBackend::publishPinned()
 {
@@ -784,7 +773,7 @@ void ReceiverUiBackend::publishPinned()
     for (auto it = m_pinnedMeta.constBegin(); it != m_pinnedMeta.constEnd(); ++it) {
         QJsonObject o = it.value();
         const Station* live = nullptr;
-        for (const Station& s : m_stations)
+        for (const Station& s : m_registry.stations())
             if (s.pubkey == it.key()) { live = &s; break; }
         o["online"] = (live != nullptr);
         o["pinned"] = true;

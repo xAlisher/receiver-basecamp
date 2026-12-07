@@ -1,0 +1,8 @@
+module radio_module {
+  version "0.2.3"
+  description "Booth core, as Receiver uses it (receiver#118). Receiver calls only getLocalAnnounce, and only as an optional dependency: radio_module is never installed or loaded because of Receiver, and an older radio_module without the method reads as no local station. Keep in step with booth-basecamp radio_module/src/radio_interface.h."
+  category "media"
+  depends [delivery_module]
+
+  method getLocalAnnounce() -> tstr description "{ok:true, announce:\"<signed announce JSON>\"|\"\"}: the station this Basecamp is announcing, empty when not announcing or private"
+}

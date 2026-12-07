@@ -168,9 +168,13 @@ Item {
     // #13/#24 secondary line. onion → "IP hidden by Tor" (a persistent fingerprint makes a station
     // pseudonymous, not anonymous, so this is the honest framing); append " · <pgp words>" when the
     // announce is signed + verified. Direct → "<host> · <privacy>" + the words when verified.
-    function hostLine(host, privacy, fingerprint, keySource) {
+    // #118 local = broadcast by the Booth of THIS Basecamp (read from radio_module, not the network).
+    function hostLine(host, privacy, fingerprint, keySource, local) {
         var fp = (fingerprint && fingerprint.length) ? " · " + fingerprint : ""
-        if ((privacy || "").toLowerCase() === "onion")
+        var onion = (privacy || "").toLowerCase() === "onion"
+        if (local)                                   // #118 "This Basecamp" stands in for the host label
+            return "This Basecamp" + (onion ? " · IP hidden by Tor" : "") + fp
+        if (onion)
             return "IP hidden by Tor" + fp        // all Tor stations: "IP hidden by Tor · <fingerprint>"
         var h = (host && host.length) ? host : "anonymous"
         return h + (privacy ? " · " + privacy : "") + fp
@@ -178,7 +182,7 @@ Item {
     function playingHostLine() {
         var ss = root.stations()
         for (var i = 0; i < ss.length; i++)
-            if (ss[i].name === root.nowPlaying) return root.hostLine(ss[i].host, ss[i].privacy, ss[i].fingerprint, ss[i].keySource)
+            if (ss[i].name === root.nowPlaying) return root.hostLine(ss[i].host, ss[i].privacy, ss[i].fingerprint, ss[i].keySource, ss[i].local)
         return "IP hidden by Tor"
     }
     // #40 current show of the station we're playing (for the player bar)
@@ -877,7 +881,7 @@ Item {
                                text: (modelData.nowPlaying || "").length > 0 ? modelData.nowPlaying : (modelData.description || "")
                                color: (modelData.nowPlaying || "").length > 0 ? root.accent : root.textSecondary
                                font.pixelSize: Theme.typography.secondaryText; width: parent.width; elide: Text.ElideRight }
-                        LogosText { text: root.hostLine(modelData.host, modelData.privacy, modelData.fingerprint, modelData.keySource)
+                        LogosText { text: root.hostLine(modelData.host, modelData.privacy, modelData.fingerprint, modelData.keySource, modelData.local)
                                color: root.textSecondary; font.pixelSize: Theme.typography.secondaryText; width: parent.width; elide: Text.ElideRight }
                     }
                     MouseArea {

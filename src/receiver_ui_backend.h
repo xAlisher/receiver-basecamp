@@ -8,6 +8,7 @@
 #include <QDateTime>
 #include "rep_receiver_ui_source.h"      // ReceiverUiSimpleSource (repc from src/receiver_ui.rep)
 #include "logos_ui_plugin_context.h"     // LogosUiPluginContext: modules() + onContextReady()
+#include "station_registry.h"            // live station list: verify, order, dedup, TTL (+ #118 local station)
 
 class QTimer;
 class QProcess;
@@ -42,28 +43,12 @@ protected:
     void onContextReady() override;
 
 private:
-    struct Station {
-        QString name;
-        QString host;
-        QString streamUrl;
-        QString privacy;
-        QString topic;
-        QString nowPlaying;   // #40 current show/track from the announce (may be empty)
-        QString description;  // station description — shown when there's no now-playing metadata
-        QString pubkey;       // #13 verified station identity ("" = unverified / anonymous v:1)
-        QString fingerprint;  // #13 3-word PGP fingerprint of pubkey (for display + pin)
-        QString keySource;    // #4 "keycard" | "autogen" (from the signed announce) — drives the display
-        bool    verified = false;
-        qint64  lastSeenMs = 0;
-        qint64  startedAt = 0;  // #112 from the SIGNED announce: (startedAt, seq) orders announces per station
-        qint64  seq = 0;
-        QString path;           // #114 stream path from the signed announce (part of the station's identity)
-    };
-
     void wireDeliveryEvents();                       // subscribe to delivery events AFTER createNode (reentrancy)
-    void ingestAnnounce(const QVariant& payload);   // robust base64/utf8 decode → JSON → registry
+    void ingestAnnounce(const QVariant& payload);   // robust base64/utf8 decode → JSON → applyAnnounce
+    void applyAnnounce(const QJsonObject& announce, StationRegistry::Source source);  // verify + list + side effects
     void pruneStations();                            // drop stations past the TTL
-    void publishStations();                          // rebuild stationsJson PROP from m_stations
+    void pollLocalStation();                         // #118 read this Basecamp's Booth (radio_module) directly
+    void publishStations();                          // rebuild stationsJson PROP from the registry
     void publishPinned();                            // #14 rebuild pinnedJson (online = live station w/ same pubkey)
     void loadPins();                                 // #14 restore pinned set from QSettings
     void savePins();                                 // #14 persist pinned set to QSettings
@@ -107,10 +92,13 @@ private:
     bool          m_audioFlowing = false;   // #23 ffplay emitted decode stats → real audio is flowing
     int           m_reapCount   = 0;        // #23 how many times we've reaped the listener Tor this play
 
-    QHash<QString, Station> m_stations;   // keyed by stationKey(): signed → topic|pubkey|path, unsigned → topic|name
-    // #114 newest (startedAt, seq) seen per signed station (pubkey|path). Outlives the 45 s TTL, so a replayed
-    // old announce can't resurrect a station or an old NAME after its entry expired.
-    QHash<QString, QPair<qint64, qint64>> m_highWater;
+    StationRegistry m_registry;   // live stations (network + #118 this Basecamp's own Booth)
+    // #118 poll state for radio_module.getLocalAnnounce: one call in flight at a time; after an unusable
+    // answer (no Booth, an older radio_module) poll every kLocalIdleTicks prune ticks instead of every tick.
+    bool m_localPollInFlight = false;
+    int  m_localPollWait = 0;
+    LocalAnnounce::Reply m_localLast = LocalAnnounce::Reply::Unavailable;
+    bool m_localAnswered = false;   // diag the first answer even when it matches m_localLast
     bool m_resubscribedOnConnect = false;   // #116 renew subscriptions once the node first reports Connected
     QSet<QString> m_subscribed;
 
