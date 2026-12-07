@@ -17,26 +17,33 @@
 
   outputs = inputs@{ logos-module-builder, nixpkgs-2405, ... }:
     let
-      # Build the helper bundle for the HOST system (each dev/release build is single-system, so
-      # `builtins.currentSystem` is right — build with `--impure`). Linux → ffplay+tor+privoxy+libpulse+
-      # libtorsocks ($ORIGIN); darwin → ffplay+tor+privoxy (@loader_path, CoreAudio) — see helper-bundle.nix.
-      # NB: currentSystem makes this IMPURE (needs `--impure`) → the catalog CI can't auto-build → releases
-      # propagate to the catalog MANUALLY. Full explanation + the pure fix (builder PR #184, function
-      # postInstall) in docs/PACKAGING.md (#80). Switch to the function form once that upstream PR merges.
-      system = builtins.currentSystem;
-      pkgs2405 = nixpkgs-2405.legacyPackages.${system};
-      ffplayMin = import ./nix/ffplay-min-fn.nix { inherit (pkgs2405) ffmpeg; };
-      helperBundle = pkgs2405.callPackage ./nix/helper-bundle.nix { inherit ffplayMin; };
+      lib = nixpkgs-2405.lib;
+      # #77/#80 The self-contained helper bundle (Linux: ffplay+tor+privoxy+libpulse+libtorsocks at $ORIGIN;
+      # darwin: ffplay+tor+privoxy at @loader_path) is built for the TARGET system. The builder's postInstall
+      # is a plain string with no system argument (upstream fix: logos-module-builder#184), so instead of
+      # reading builtins.currentSystem (impure, broke the catalog CI) we call the builder once per system,
+      # each with that system's helpers, and take every per-system output from its own call. Pure; each
+      # call is lazy, so building one system evaluates only that system's helpers.
+      helperBundleFor = system:
+        let
+          pkgs2405 = nixpkgs-2405.legacyPackages.${system};
+          ffplayMin = import ./nix/ffplay-min-fn.nix { inherit (pkgs2405) ffmpeg; };
+        in pkgs2405.callPackage ./nix/helper-bundle.nix { inherit ffplayMin; };
+      moduleFor = system: logos-module-builder.lib.mkLogosQmlModule {
+        src = ./.;
+        configFile = ./metadata.json;
+        flakeInputs = inputs;
+        # #77 ship the self-contained helpers at <moduleDir>/bin/ so the built+signed .lgx is zero-install.
+        postInstall = ''
+          mkdir -p $out/lib/bin
+          cp -a ${helperBundleFor system}/. $out/lib/bin/
+          chmod -R u+w $out/lib/bin
+        '';
+      };
+      base = moduleFor "x86_64-linux";
+      # An output is per-system when it is an attrset keyed by system names (packages, devShells, apps, …).
+      isPerSystem = v: builtins.isAttrs v && v ? x86_64-linux;
+      perSystem = name: lib.mapAttrs (system: _: (moduleFor system).${name}.${system}) base.${name};
     in
-    logos-module-builder.lib.mkLogosQmlModule {
-      src = ./.;
-      configFile = ./metadata.json;
-      flakeInputs = inputs;
-      # #77 ship the self-contained helpers at <moduleDir>/bin/ so the built+signed .lgx is zero-install.
-      postInstall = ''
-        mkdir -p $out/lib/bin
-        cp -a ${helperBundle}/. $out/lib/bin/
-        chmod -R u+w $out/lib/bin
-      '';
-    };
+    base // lib.genAttrs (builtins.filter (n: isPerSystem base.${n}) (builtins.attrNames base)) perSystem;
 }

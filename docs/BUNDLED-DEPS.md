@@ -41,7 +41,7 @@ macOS uses CoreAudio (no `libpulse`) and privoxy (no `libtorsocks`).
 3. Rebuild the bundle: `nix/build-bundle-bin.sh` → confirm the smoke test passes; note the new versions
    (`nix/print-bundled-versions.sh <bundle-dir>`).
 4. Update [`nix/bundled-versions.txt`](../nix/bundled-versions.txt) (versions + `last_reviewed` + `shipped_in`).
-5. Release per [the `/release` flow](../README.md) — build linux (`--impure`) + darwin (on the M1), sign both,
+5. Release per [the `/release` flow](../README.md) — build linux + darwin (on the M1), sign both,
    merge to a multi-variant, propagate to the catalog. **Record the bundled tool versions in the release notes.**
 
 ## Cadence
