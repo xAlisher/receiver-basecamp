@@ -1,6 +1,6 @@
 {
   "name": "receiver_ui",
-  "version": "0.5.6",
+  "version": "0.5.7",
   "type": "ui_qml",
   "interface": "universal",
   "category": "messaging",
@@ -12,8 +12,7 @@
     "delivery_module"
   ],
   "optional_dependencies": [
-    "radio_module",
-    "rln_module"
+    "radio_module"
   ],
   "uses": [
     {
@@ -46,14 +45,8 @@
     }
   },
   "dependency_overrides": {
-    "delivery_module": {
-      "file": "contracts/delivery_module.lidl"
-    },
     "radio_module": {
       "file": "contracts/radio_module.lidl"
-    },
-    "rln_module": {
-      "file": "contracts/rln_module.lidl"
     }
   }
 }

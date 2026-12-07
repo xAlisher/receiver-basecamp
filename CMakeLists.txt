@@ -23,8 +23,6 @@ logos_module(
         src/station_crypto.cpp
         src/station_registry.h
         src/station_registry.cpp
-        src/rln_status.h
-        src/rln_status.cpp
     INCLUDE_DIRS
         src
     LINK_LIBRARIES
