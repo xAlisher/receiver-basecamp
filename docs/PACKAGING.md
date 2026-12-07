@@ -1,62 +1,48 @@
-# Packaging & catalog release — the `--impure` workaround (#80)
+# Packaging & catalog release (#80)
 
 The receiver bundles its own per-system helpers (ffplay + tor + privoxy + libpulse/libtorsocks) into the
-`.lgx` for zero-install (#75). This note explains why the build currently needs `--impure`, how catalog
-releases work around it, and the upstream fix that will drop the workaround.
+`.lgx` for zero-install (#75). This note explains how the flake builds that bundle purely, so the catalog CI
+can build it.
 
-## Why the flake needs `--impure`
+## How the flake picks the right helpers per system
 
-The bundle is injected via `mkLogosQmlModule`'s `postInstall` hook. That hook is a **single string, baked
-once** — outside the builder's per-system loop. To pick the **right per-system bundle** (x86_64-linux vs
-aarch64-darwin binaries) from that one string, `flake.nix` selects it with **`builtins.currentSystem`**,
-which is **impure**. So every build must pass `--impure`:
+The bundle is injected through `mkLogosQmlModule`'s `postInstall` hook, which is a **single string** with
+no system argument. Until 0.5.7 the flake picked the bundle with `builtins.currentSystem`, which is impure:
+every build needed `--impure`, and the catalog CI (which builds purely) failed with
+`error: attribute 'currentSystem' missing`, so releases went to the catalog by hand.
+
+Since 2026-12-07 the flake calls the builder **once per system** (`moduleFor system`), each call with that
+system's helper bundle in `postInstall`, and takes every per-system output (`packages`, `devShells`,
+`apps`, …) from its own call. Nix evaluates lazily, so building one system only evaluates that system's
+helpers. A normal pure build works:
 
 ```bash
-nix build .#lgx-portable --impure       # linux-amd64 on x86_64-linux
+nix build .#lgx-portable       # linux-amd64 on x86_64-linux, darwin-arm64 on an Apple Silicon Mac
 ```
 
-A plain `nix build .#lgx-portable` fails pure eval with `error: attribute 'currentSystem' missing`.
-The `/release` skill already uses `--impure`; keep doing so until the fix below lands.
+Verified: the pure builds are byte-identical to the 0.5.7 release built the old way, on both
+x86_64-linux and aarch64-darwin.
 
-## Consequence: the catalog CI can't auto-build → manual propagation
+## Catalog release
 
-The modules-catalog release action (`Release receiver-basecamp` in `xAlisher/logos-basecamp-modules`)
-builds each variant **purely** on its native runner, so the flake fails to evaluate and the workflow
-fails. Receiver releases therefore propagate to the catalog **manually** (this is exactly what v0.3.0
-shipped):
+The `Release receiver-basecamp` workflow in `xAlisher/logos-basecamp-modules` builds each variant on its
+native runner from the pinned submodule commit, so a normal `/release` propagates: bump the submodule to
+the release tag, run the workflow, then sign the catalog `.lgx` and rebuild the index (catalog convention).
 
-1. Build **and sign** each platform's `.lgx` — `linux-amd64` on x86_64-linux, `darwin-arm64` on an M1
-   (`nix build .#lgx-portable --impure`). See the `/release` flow.
-2. `lgx merge` them into one multi-variant `.lgx`, then **sign** the merged file.
-3. `gh release create receiver_ui-v<ver>` in `xAlisher/logos-basecamp-modules` (`--target main`) with the
-   signed `.lgx` + a `sidecar.json` (Basecamp 0.2.1+ **rejects unsigned** catalog packages).
-4. `gh workflow run "Rebuild index"` → `index.json` picks up the new version (rescans every release's `.lgx`).
+The helper bundle covers x86_64-linux and aarch64-darwin. Other systems evaluate, but their helpers are
+untested.
 
-`linux-arm64` is omitted from these releases (the bundle only covers x86_64-linux + aarch64-darwin so far).
+## Upstream
 
-## The fix in flight — `logos-co/logos-module-builder` PR #184
-
-The builder PR makes `postInstall` accept a **function `{ system, pkgs }: string`**, evaluated per-system
-(mirrors the existing `preConfigure` handling) — so no `currentSystem`, pure eval. **Verified**: a receiver
-build against that branch with
+`logos-co/logos-module-builder` PR #184 lets `postInstall` be a function `{ system, pkgs }: string`. When it
+merges, `moduleFor` can collapse back into a single builder call with the function form:
 
 ```nix
 postInstall = { system, pkgs }: ''
   mkdir -p $out/lib/bin
-  cp -a ${helperBundleFor system}/. $out/lib/bin/   # helperBundleFor = nixpkgs-2405 bundle for `system`
+  cp -a ${helperBundleFor system}/. $out/lib/bin/
 '';
 ```
-
-builds with `nix build .#lgx-portable` — **no `--impure`** — and produces the correctly-bundled `.lgx`.
-
-### When #184 merges — adopt it (drops this whole workaround)
-
-1. `nix flake lock --update-input logos-module-builder` (to the merged rev).
-2. In `flake.nix`, replace the `system = builtins.currentSystem;` block + string `postInstall` with the
-   **function** form above (`helperBundleFor system` built from `nixpkgs-2405.legacyPackages.${system}`).
-3. Build **pure** (`nix build .#lgx-portable`) — the `Release receiver-basecamp` catalog workflow auto-builds
-   again → delete manual steps §2–§4 above; a normal `/release` propagates everything.
-4. Optionally add `aarch64-linux` (linux-arm64) to `nix/helper-bundle.nix` for full variant parity.
 
 ## See also
 - #75 self-contained bundling · #77 flake-native `postInstall` injection · #81 bundled-deps security · `docs/BUNDLED-DEPS.md`
